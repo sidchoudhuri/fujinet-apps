@@ -243,12 +243,24 @@ static void cmd_crlf(void)
   cmd_byte(0x0A);
 }
 
-// Split server into host (in tempHost) and port
+// Split server ("host", "host:port" or "host[:port]/prefix") into host (in
+// tempHost), path prefix (in tempPrefix, without a trailing /) and port
 static char tempHost[41];
+static char tempPrefix[41];
 static unsigned int server_port(void)
 {
-  char *colon;
+  char *colon, *slash;
+  unsigned char n;
   strcpy(tempHost, server);
+  tempPrefix[0] = 0;
+  slash = strchr(tempHost, '/');
+  if (slash) {
+    strcpy(tempPrefix, slash);
+    *slash = 0;
+    n = (unsigned char)strlen(tempPrefix);
+    while (n && tempPrefix[n - 1] == '/')
+      tempPrefix[--n] = 0;
+  }
   colon = strchr(tempHost, ':');
   if (colon) {
     *colon = 0;
@@ -271,6 +283,8 @@ uint16_t c64u_http_get(const char *url, unsigned char *buffer, uint16_t max_len)
 
   // The request line carries the full URL (proxy style); the Host header is
   // the URL's own host. A URL without a scheme goes as it is.
+  // With a path in the server setting (a relay on a host that routes by Host,
+  // such as Heroku), it goes as prefix/scheme/host/path and Host is the server.
   path = url;
   urlHost[0] = 0;
   p = strstr(url, "://");
@@ -297,11 +311,20 @@ uint16_t c64u_http_get(const char *url, unsigned char *buffer, uint16_t max_len)
   cmd_start(NET, NET_WRITE);
   cmd_byte(handle);
   cmd_ascii("GET ");
-  cmd_ascii(path);
+  if (tempPrefix[0] && p) {
+    cmd_ascii(tempPrefix);
+    cmd_byte('/');
+    for (i = 0; url + i < p - 3; ++i)  // the scheme
+      cmd_byte(to_ascii(url[i]));
+    cmd_byte('/');
+    cmd_ascii(p);                      // host/path?query
+  } else {
+    cmd_ascii(path);
+  }
   cmd_ascii(" HTTP/1.0");
   cmd_crlf();
   cmd_ascii("Host: ");
-  cmd_ascii(urlHost[0] ? urlHost : tempHost);
+  cmd_ascii((urlHost[0] && !tempPrefix[0]) ? urlHost : tempHost);
   cmd_crlf();
   cmd_ascii("Connection: close");
   cmd_crlf();
@@ -473,7 +496,7 @@ static void input_line(char *buf, unsigned char max)
 
 static void ask_server(void)
 {
-  cputs("\r\nServer or relay (host or host:port):\r\n");
+  cputs("\r\nServer or relay (host, host:port or\r\nhost/r for a relay on Heroku):\r\n");
   textcolor(COLOR_WHITE);
   input_line(server, sizeof(server) - 1);
   textcolor(COLOR_GRAY3);

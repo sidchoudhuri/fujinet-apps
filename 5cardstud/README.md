@@ -45,7 +45,7 @@ make TARGETS=c64 C64U=1
 
 - **Command Interface:** turn it on in the Ultimate menu (C64 Ultimate: Memory & ROMs > Command Interface; Ultimate 64 / Ultimate-II+: F2 > C64 and Cartridge Settings > Command Interface). At startup the game checks for it, and for a network connection, and tells you if either is missing.
 - **Server:** the Ultimate has no TLS, so the game talks plain HTTP to a server or relay you set at startup (`host` or `host:port`). Press **S** on the startup screen to change it. The full URL goes in the request line, as to a web proxy, so it can be:
-  - [fujinet-uci-relay](https://github.com/sidchoudhuri/fujinet-uci-relay), which fetches it over HTTPS from the public server (play against everyone), or
+  - [fujinet-uci-relay](https://github.com/sidchoudhuri/fujinet-uci-relay), which fetches it over HTTPS from the public server (play against everyone). For a relay on Heroku, add `/r` after the host (`my-relay.herokuapp.com/r`): the game then sends the URL in the path, as `/r/https/host/path`. Or
   - your own copy of the [5 Card Stud server](https://github.com/FujiNetWIFI/servers/tree/main/fujinet-game-system/5cardstud/server) (`PORT=8080 go run .`), which uses only the path.
 - **App keys and the server setting** are kept as files on the drive the game was loaded from (`fcs-server` and `*.key`), so run it from a writable disk or folder.
 
