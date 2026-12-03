@@ -5,9 +5,11 @@
   C64 Ultimate support: runs the game with no FujiNet.
 
   - HTTP goes over the Ultimate Command Interface (UCI) network target ($03):
-    a plain HTTP/1.0 GET over a TCP socket. The C64 Ultimate has no TLS, so
-    the server is set at startup (host or host:port) and an https:// endpoint
-    is fetched from it over plain HTTP.
+    a plain HTTP/1.0 GET over a TCP socket to the server set at startup (host
+    or host:port). The full URL goes in the request line, as to a web proxy,
+    so the server can be the game server itself (it uses only the path) or
+    fujinet-uci-relay, which fetches the URL over HTTPS: the Ultimate has no
+    TLS.
   - At startup the Command Interface is checked; if it is off, or the network
     is not up, the player is told what to do and can try again.
   - App keys and the server setting are kept as files on the drive the game
@@ -257,7 +259,8 @@ static unsigned int server_port(void)
 
 uint16_t c64u_http_get(const char *url, unsigned char *buffer, uint16_t max_len)
 {
-  static const char *path;
+  static const char *path, *p;
+  static char urlHost[64];
   static unsigned int port, count, i, bodylen, start;
   static unsigned char handle, match, hpos, ok200, inbody, b;
   static unsigned char code[3];
@@ -266,12 +269,17 @@ uint16_t c64u_http_get(const char *url, unsigned char *buffer, uint16_t max_len)
   if (!server[0])
     return 0;
 
-  // Keep only the path (and query) of the url; the host is the server set at startup
-  path = strstr(url, "://");
-  path = path ? path + 3 : url;
-  path = strchr(path, '/');
-  if (!path)
-    path = "/";
+  // The request line carries the full URL (proxy style); the Host header is
+  // the URL's own host. A URL without a scheme goes as it is.
+  path = url;
+  urlHost[0] = 0;
+  p = strstr(url, "://");
+  if (p) {
+    p += 3;
+    for (i = 0; p[i] && p[i] != '/' && p[i] != '?' && i < sizeof(urlHost) - 1; ++i)
+      urlHost[i] = p[i];
+    urlHost[i] = 0;
+  }
 
   port = server_port();
 
@@ -293,7 +301,7 @@ uint16_t c64u_http_get(const char *url, unsigned char *buffer, uint16_t max_len)
   cmd_ascii(" HTTP/1.0");
   cmd_crlf();
   cmd_ascii("Host: ");
-  cmd_ascii(tempHost);
+  cmd_ascii(urlHost[0] ? urlHost : tempHost);
   cmd_crlf();
   cmd_ascii("Connection: close");
   cmd_crlf();
@@ -465,7 +473,7 @@ static void input_line(char *buf, unsigned char max)
 
 static void ask_server(void)
 {
-  cputs("\r\nServer (host or host:port):\r\n");
+  cputs("\r\nServer or relay (host or host:port):\r\n");
   textcolor(COLOR_WHITE);
   input_line(server, sizeof(server) - 1);
   textcolor(COLOR_GRAY3);
