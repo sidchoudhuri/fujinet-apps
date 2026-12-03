@@ -43,7 +43,7 @@ make TARGETS=c64 C64U=1
 
 (The C64 build needs a current cc65 from git; cc65 2.19 stops on a `drawCards` declaration in `gamelogic.h`.)
 
-- **Command Interface:** turn on Command Interface in the Ultimate menu. At startup the game checks for it, and for a network connection, and tells you if either is missing.
+- **Command Interface:** turn it on in the Ultimate menu (C64 Ultimate: Memory & ROMs > Command Interface; Ultimate 64 / Ultimate-II+: F2 > C64 and Cartridge Settings > Command Interface). At startup the game checks for it, and for a network connection, and tells you if either is missing.
 - **Server:** the Ultimate has no TLS, so the game talks plain HTTP to a server you set at startup (`host` or `host:port`). Press **S** on the startup screen to change it. Run your own copy of the [5 Card Stud server](https://github.com/FujiNetWIFI/servers/tree/main/fujinet-game-system/5cardstud/server) (`PORT=8080 go run .`), or a plain HTTP relay to the public server.
 - **App keys and the server setting** are kept as files on the drive the game was loaded from (`fcs-server` and `*.key`), so run it from a writable disk or folder.
 

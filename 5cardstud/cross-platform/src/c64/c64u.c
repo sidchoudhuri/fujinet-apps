@@ -502,8 +502,18 @@ void c64u_startup(void)
         cputs("The Command Interface is off.\r\n\r\n");
         textcolor(COLOR_GRAY3);
         cputs("Open the Ultimate menu and set\r\n");
-        cputs("Command Interface to Enabled,\r\n");
-        cputs("then return here.\r\n");
+        cputs("Command Interface to Enabled:\r\n\r\n");
+        textcolor(COLOR_WHITE);
+        cputs("C64 Ultimate:\r\n");
+        textcolor(COLOR_GRAY3);
+        cputs("  Memory & ROMs >\r\n");
+        cputs("  Command Interface\r\n\r\n");
+        textcolor(COLOR_WHITE);
+        cputs("Ultimate 64 / Ultimate-II+:\r\n");
+        textcolor(COLOR_GRAY3);
+        cputs("  F2 > C64 and Cartridge Settings >\r\n");
+        cputs("  Command Interface\r\n\r\n");
+        cputs("Then return here.\r\n");
         break;
       case UCI_NO_NET:
         cputs("The network does not answer.\r\n\r\n");
