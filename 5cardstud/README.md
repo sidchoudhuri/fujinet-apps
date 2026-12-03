@@ -51,4 +51,6 @@ make TARGETS=c64 C64U=1
   The game sends the URL in the path first (`/r/https/host/path`), which every relay takes, Heroku included; a game server answers that with 404, so the game then sends the full URL in the request line, as to a web proxy, and keeps doing so until the server is changed.
 - **App keys and the server setting** are kept as files on the drive the game was loaded from (`fcs-server` and `*.key`), so run it from a writable disk or folder.
 
+For testing, `make TARGETS=c64 C64U=1 C64U_DEBUG=1` adds a line on the status bar after every request (form, how it ended, HTTP status, bytes read, the Ultimate's status text).
+
 The changes are in `src/c64/c64u.c` and behind `#ifdef C64U` in `src/c64/network.c` and `src/c64/appkey.c`; the normal C64 build is unchanged.

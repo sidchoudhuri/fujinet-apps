@@ -24,6 +24,10 @@
 #include <stdint.h>
 #include <peekpoke.h>
 #include "c64u.h"
+#ifdef C64U_DEBUG
+#include <stdio.h>
+#include "../platform-specific/graphics.h"
+#endif
 
 // UCI registers
 #define UCI_CTRL (*(volatile unsigned char *)0xDF1C)
@@ -53,7 +57,7 @@
 #define NET_READ       0x10
 #define NET_WRITE      0x11
 
-#define READ_LEN 892      // bytes asked for per socket read (the response queue is 896)
+#define READ_LEN 512      // bytes asked for per socket read (well under the 896-byte response queue)
 #define HTTP_TIMEOUT 600  // jiffies (about 10 s) with no data before giving up
 
 #define SERVER_FILE "fcs-server"
@@ -181,6 +185,12 @@ static unsigned char status_ok(void)
   return statlen >= 2 && stat[0] == '0' && stat[1] == '0';
 }
 
+// Status "01,CONNECTION CLOSED BY HOST"?
+static unsigned char closed(void)
+{
+  return statlen >= 2 && stat[0] == '0' && stat[1] == '1';
+}
+
 /* ---------------------------------------------------------------------------
    Command Interface check
 --------------------------------------------------------------------------- */
@@ -269,7 +279,37 @@ static unsigned int server_port(void)
   return 80;
 }
 
-static unsigned char got404;  // the last http_once() got a 404
+static unsigned char got404;  // the last http_once() got a 400 or 404 (not a relay)
+
+#ifdef C64U_DEBUG
+// Debug build (make ... C64U_DEBUG=1): after each request, a line on the
+// status bar: form (p path, f full), where it ended (o open, w write,
+// r read, c closed, l length, t timeout), HTTP code, body bytes, bytes read
+// in how many reads, and the Ultimate's last status text
+static char dbgLine[48];
+static unsigned char dbgStage, dbgReads;
+static unsigned int dbgBytes;
+static void dbg_show(const char *prefix, const unsigned char *code, unsigned int bodylen)
+{
+  unsigned char k;
+  sprintf(dbgLine, "%c%c %c%c%c b%u r%u/%u ", prefix ? 'p' : 'f', dbgStage,
+          code[0] ? code[0] : '-', code[1] ? code[1] : '-', code[2] ? code[2] : '-',
+          bodylen, dbgBytes, dbgReads);
+  k = (unsigned char)strlen(dbgLine);
+  strncat(dbgLine, (const char *)stat, sizeof(dbgLine) - 1 - k);
+  drawStatusText(dbgLine);
+  for (k = 0; k < 120; ++k)
+    waitvsync();
+}
+#define DBG(x) x
+#else
+#define DBG(x)
+#endif
+
+// "content-length:" in ASCII (literals in this file are PETSCII)
+static const unsigned char clHeader[15] = {
+  0x63, 0x6F, 0x6E, 0x74, 0x65, 0x6E, 0x74, 0x2D, 0x6C, 0x65, 0x6E, 0x67, 0x74, 0x68, 0x3A
+};
 
 // One HTTP GET of url from the server. With prefix (path form), the request
 // line is prefix/scheme/host/path and Host is the server: every relay takes
@@ -282,11 +322,14 @@ static uint16_t http_once(const char *url, unsigned char *buffer, uint16_t max_l
 {
   static const char *path, *p;
   static char urlHost[64];
-  static unsigned int port, count, i, bodylen, start;
-  static unsigned char handle, match, hpos, ok200, inbody, b;
+  static unsigned int port, count, i, bodylen, start, total, clen;
+  static unsigned char handle, match, hpos, ok200, inbody, b, hasLen, complete, hlen, j;
   static unsigned char code[3];
+  static unsigned char hline[24];  // the start of the header line being read
 
   got404 = 0;
+  code[0] = code[1] = code[2] = 0;
+  DBG(dbgStage = 'o'; dbgReads = 0; dbgBytes = 0;)
   path = url;
   urlHost[0] = 0;
   p = strstr(url, "://");
@@ -305,9 +348,12 @@ static uint16_t http_once(const char *url, unsigned char *buffer, uint16_t max_l
   cmd_byte(port >> 8);
   cmd_ascii(tempHost);
   cmd_byte(0);
-  if (uci_exec(HTTP_TIMEOUT) || !status_ok() || resplen < 1)
+  if (uci_exec(HTTP_TIMEOUT) || !status_ok() || resplen < 1) {
+    DBG(dbg_show(prefix, code, 0);)
     return 0;
+  }
   handle = resp[0];
+  DBG(dbgStage = 'w';)
 
   // Request
   cmd_start(NET, NET_WRITE);
@@ -337,11 +383,19 @@ static uint16_t http_once(const char *url, unsigned char *buffer, uint16_t max_l
 
   if (uci_exec(HTTP_TIMEOUT) || !status_ok())
     goto done;
+  DBG(dbgStage = 'r';)
 
-  // Response: headers, then the body into buffer
+  // Response: headers, then the body into buffer. The response ends when the
+  // server closes the connection, or once Content-Length bytes of body are in
+  // (some hosts, Heroku's router for one, keep the connection open)
   match = 0;
   hpos = 0;
   inbody = 0;
+  total = 0;
+  clen = 0;
+  hasLen = 0;
+  complete = 0;
+  hlen = 0;
   start = jiffies();
 
   for (;;) {
@@ -358,12 +412,17 @@ static uint16_t http_once(const char *url, unsigned char *buffer, uint16_t max_l
       if (count > resplen - 2)
         count = resplen - 2;
     }
+    DBG(++dbgReads; dbgBytes += count;)
 
     if (count == 0) {
-      // "01,CONNECTION CLOSED BY HOST" ends the response
-      if (statlen >= 2 && stat[0] == '0' && stat[1] == '1')
+      // "01,CONNECTION CLOSED BY HOST" ends the response (other statuses
+      // can come while no data has arrived yet: keep reading until the timeout)
+      if (closed()) {
+        DBG(dbgStage = 'c';)
         break;
+      }
       if (jiffies() - start > HTTP_TIMEOUT) {
+        DBG(dbgStage = 't';)
         ok200 = 0;
         goto done;
       }
@@ -376,7 +435,29 @@ static uint16_t http_once(const char *url, unsigned char *buffer, uint16_t max_l
       if (inbody) {
         if (bodylen < max_len)
           buffer[bodylen++] = b;
+        if (hasLen && ++total >= clen) {
+          DBG(dbgStage = 'l';)
+          complete = 1;
+          break;
+        }
         continue;
+      }
+      // Header lines: look for Content-Length
+      if (b == 0x0D || b == 0x0A) {
+        if (hlen > sizeof(clHeader)) {
+          for (j = 0; j < sizeof(clHeader) && (hline[j] | 0x20) == clHeader[j]; ++j)
+            ;
+          if (j == sizeof(clHeader)) {
+            hasLen = 1;
+            clen = 0;
+            for (j = sizeof(clHeader); j < hlen; ++j)
+              if (hline[j] >= '0' && hline[j] <= '9')
+                clen = clen * 10 + (hline[j] - '0');
+          }
+        }
+        hlen = 0;
+      } else if (hlen < sizeof(hline)) {
+        hline[hlen++] = b;
       }
       // Status line: "HTTP/1.x 200 ..."
       if (hpos >= 9 && hpos <= 11)
@@ -385,19 +466,32 @@ static uint16_t http_once(const char *url, unsigned char *buffer, uint16_t max_l
         ++hpos;
       if (hpos == 12) {
         ok200 = (code[0] == '2' && code[1] == '0' && code[2] == '0');
-        got404 = (code[0] == '4' && code[1] == '0' && code[2] == '4');
+        got404 = (code[0] == '4' && code[1] == '0' && (code[2] == '4' || code[2] == '0'));
       }
       // End of headers: CR LF CR LF
       if (b == ((match & 1) ? 0x0A : 0x0D)) {
-        if (++match == 4)
+        if (++match == 4) {
           inbody = 1;
+          if (hasLen && clen == 0) {
+            complete = 1;
+            break;
+          }
+        }
       } else {
         match = (b == 0x0D) ? 1 : 0;
       }
     }
+    if (complete)
+      break;
+    // The last data can come with "01,CONNECTION CLOSED BY HOST"
+    if (closed()) {
+      DBG(dbgStage = 'c';)
+      break;
+    }
   }
 
 done:
+  DBG(dbg_show(prefix, code, bodylen);)
   cmd_start(NET, NET_CLOSE);
   cmd_byte(handle);
   uci_exec(60);
@@ -406,7 +500,8 @@ done:
 }
 
 // Which form the server takes, found on the first request: path form first
-// (any relay); a 404 means a game server reached directly, so the full URL.
+// (any relay); a 404 or 400 means a game server reached directly (or a relay
+// older than the path form), so the full URL.
 #define FORM_UNKNOWN 0
 #define FORM_PATH    1
 #define FORM_FULL    2

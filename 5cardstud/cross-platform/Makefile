@@ -64,6 +64,9 @@ ASFLAGS =
 #   make TARGETS=c64 C64U=1
 ifdef C64U
 CFLAGS += -DC64U
+ifdef C64U_DEBUG
+CFLAGS += -DC64U_DEBUG
+endif
 endif
 
 # Additional linker flags and options.
