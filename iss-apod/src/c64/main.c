@@ -37,6 +37,24 @@ char lon_s[16], lat_s[16];
 int lon, lat;
 unsigned char have_pos;
 
+#ifdef C64U_DEBUG
+// Debug build: the last request's result on row 21, kept for 2 seconds
+static char dbg[41];
+void c64u_debug(const char *line)
+{
+  unsigned char k;
+  strncpy(dbg, line, 40);
+  for (k = (unsigned char)strlen(dbg); k < 40; ++k)
+    dbg[k] = ' ';
+  dbg[40] = 0;
+  VIC.ctrl1 |= 0x10;  // screen on, even while a picture loads
+  graphics_gotoxy(0, 21);
+  text(dbg, true);
+  for (k = 0; k < 100; ++k)
+    waitvsync();
+}
+#endif
+
 static unsigned int jiffies(void)
 {
   unsigned int j;
@@ -48,6 +66,7 @@ static unsigned int jiffies(void)
 
 static void iss_screen(bool failed)
 {
+  apod_off();
   VIC.ctrl2 &= ~0x10;  // hi-res
   VIC.bordercolor = COLOR_BLACK;
   map();
@@ -55,6 +74,12 @@ static void iss_screen(bool failed)
   graphics_gotoxy(0, 22);
   if (failed)
     text("  COULDN'T GET THE PICTURE: A TO RETRY  ", false);
+#ifdef C64U_DEBUG
+  if (dbg[0]) {
+    graphics_gotoxy(0, 21);
+    text(dbg, true);
+  }
+#endif
   else
     text("      A: ASTRONOMY PICTURE OF THE DAY    ", false);
   if (have_pos) {

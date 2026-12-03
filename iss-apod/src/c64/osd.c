@@ -38,6 +38,8 @@ void osd(char *lon_s, char *lat_s, unsigned long ts)
   for (i = 0; i < strlen(tmp); i++) 
   {
     if (tmp[i] == 13) tmp[i] = 32;
+    // and cc65's ctime() ends with a line feed ($0A), drawn as a reverse J: drop it
+    if (tmp[i] == 10) memmove(tmp + i, tmp + i + 1, strlen(tmp + i));
   }
   
   text(tmp,false);

@@ -23,4 +23,9 @@ extern void (*c64u_sink)(unsigned char b);
 // Returns the number of body bytes read, or 0 on any error.
 uint16_t c64u_http_get(const char *url, unsigned char *buffer, uint16_t max_len);
 
+#ifdef C64U_DEBUG
+// Debug build: the program shows this line after every request
+void c64u_debug(const char *line);
+#endif
+
 #endif /* C64U_H */

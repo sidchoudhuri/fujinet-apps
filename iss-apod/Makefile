@@ -4,7 +4,7 @@
 #   make C64U_DEBUG=1  adds a status line after each request
 
 PROGRAM := iss-apod
-SRC := $(wildcard src/c64/*.c)
+SRC := $(wildcard src/c64/*.c src/c64/*.s)
 CFLAGS := -t c64 -Os --static-locals -DC64U
 ifdef C64U_DEBUG
 CFLAGS += -DC64U_DEBUG

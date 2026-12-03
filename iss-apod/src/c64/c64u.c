@@ -26,7 +26,6 @@
 #include "c64u.h"
 #ifdef C64U_DEBUG
 #include <stdio.h>
-#include "../platform-specific/graphics.h"
 #endif
 
 // UCI registers
@@ -298,9 +297,7 @@ static void dbg_show(const char *prefix, const unsigned char *code, unsigned int
           bodylen, dbgBytes, dbgReads);
   k = (unsigned char)strlen(dbgLine);
   strncat(dbgLine, (const char *)stat, sizeof(dbgLine) - 1 - k);
-  drawStatusText(dbgLine);
-  for (k = 0; k < 120; ++k)
-    waitvsync();
+  c64u_debug(dbgLine);
 }
 #define DBG(x) x
 #else
@@ -516,8 +513,10 @@ uint16_t c64u_http_get(const char *url, unsigned char *buffer, uint16_t max_len)
   static uint16_t n;
 
   c64u_startup();
-  if (!server[0])
+  if (!server[0]) {
+    DBG(c64u_debug("no server set");)
     return 0;
+  }
 
   // A path typed after the host (host/r) is always the path form
   server_port();
