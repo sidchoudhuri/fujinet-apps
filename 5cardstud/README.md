@@ -44,9 +44,11 @@ make TARGETS=c64 C64U=1
 (The C64 build needs a current cc65 from git; cc65 2.19 stops on a `drawCards` declaration in `gamelogic.h`.)
 
 - **Command Interface:** turn it on in the Ultimate menu (C64 Ultimate: Memory & ROMs > Command Interface; Ultimate 64 / Ultimate-II+: F2 > C64 and Cartridge Settings > Command Interface). At startup the game checks for it, and for a network connection, and tells you if either is missing.
-- **Server:** the Ultimate has no TLS, so the game talks plain HTTP to a server or relay you set at startup (`host` or `host:port`). Press **S** on the startup screen to change it. The full URL goes in the request line, as to a web proxy, so it can be:
-  - [fujinet-uci-relay](https://github.com/sidchoudhuri/fujinet-uci-relay), which fetches it over HTTPS from the public server (play against everyone). For a relay on Heroku, add `/r` after the host (`my-relay.herokuapp.com/r`): the game then sends the URL in the path, as `/r/https/host/path`. Or
-  - your own copy of the [5 Card Stud server](https://github.com/FujiNetWIFI/servers/tree/main/fujinet-game-system/5cardstud/server) (`PORT=8080 go run .`), which uses only the path.
+- **Server:** the Ultimate has no TLS, so the game talks plain HTTP to a server or relay you set at startup (`host` or `host:port`, up to 80 characters). Press **S** on the startup screen to change it. It can be:
+  - [fujinet-uci-relay](https://github.com/sidchoudhuri/fujinet-uci-relay), which fetches it over HTTPS from the public server (play against everyone), on your own computer or hosted (Heroku, a NAS), or
+  - your own copy of the [5 Card Stud server](https://github.com/FujiNetWIFI/servers/tree/main/fujinet-game-system/5cardstud/server) (`PORT=8080 go run .`).
+
+  The game sends the URL in the path first (`/r/https/host/path`), which every relay takes, Heroku included; a game server answers that with 404, so the game then sends the full URL in the request line, as to a web proxy, and keeps doing so until the server is changed.
 - **App keys and the server setting** are kept as files on the drive the game was loaded from (`fcs-server` and `*.key`), so run it from a writable disk or folder.
 
 The changes are in `src/c64/c64u.c` and behind `#ifdef C64U` in `src/c64/network.c` and `src/c64/appkey.c`; the normal C64 build is unchanged.

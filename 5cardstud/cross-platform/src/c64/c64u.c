@@ -6,10 +6,10 @@
 
   - HTTP goes over the Ultimate Command Interface (UCI) network target ($03):
     a plain HTTP/1.0 GET over a TCP socket to the server set at startup (host
-    or host:port). The full URL goes in the request line, as to a web proxy,
-    so the server can be the game server itself (it uses only the path) or
-    fujinet-uci-relay, which fetches the URL over HTTPS: the Ultimate has no
-    TLS.
+    or host:port). That's fujinet-uci-relay, which fetches the URL over HTTPS
+    (the Ultimate has no TLS), or a game server that takes plain HTTP. The
+    URL goes in the path (/r/https/host/path) for a relay, or in full, as to a
+    web proxy, for a game server; the first request finds out which.
   - At startup the Command Interface is checked; if it is off, or the network
     is not up, the player is told what to do and can try again.
   - App keys and the server setting are kept as files on the drive the game
@@ -69,7 +69,7 @@ static unsigned char stat[64];
 static unsigned char statlen;
 static unsigned char ip[4];
 
-static char server[41];  // host or host:port, as typed
+static char server[81];  // host, host:port or host[:port]/prefix, as typed
 
 /* ---------------------------------------------------------------------------
    Low level UCI
@@ -245,8 +245,8 @@ static void cmd_crlf(void)
 
 // Split server ("host", "host:port" or "host[:port]/prefix") into host (in
 // tempHost), path prefix (in tempPrefix, without a trailing /) and port
-static char tempHost[41];
-static char tempPrefix[41];
+static char tempHost[81];
+static char tempPrefix[81];
 static unsigned int server_port(void)
 {
   char *colon, *slash;
@@ -269,7 +269,16 @@ static unsigned int server_port(void)
   return 80;
 }
 
-uint16_t c64u_http_get(const char *url, unsigned char *buffer, uint16_t max_len)
+static unsigned char got404;  // the last http_once() got a 404
+
+// One HTTP GET of url from the server. With prefix (path form), the request
+// line is prefix/scheme/host/path and Host is the server: every relay takes
+// it, and so does one on a host that routes by Host, such as Heroku. Without
+// it (full-URL form), the request line is the full URL, as to a web proxy, and
+// Host is the URL's own host: a relay takes it too, and a game server reached
+// directly uses only the path. A URL without a scheme goes as it is.
+// Returns the body length for a 200, otherwise 0.
+static uint16_t http_once(const char *url, unsigned char *buffer, uint16_t max_len, const char *prefix)
 {
   static const char *path, *p;
   static char urlHost[64];
@@ -277,14 +286,7 @@ uint16_t c64u_http_get(const char *url, unsigned char *buffer, uint16_t max_len)
   static unsigned char handle, match, hpos, ok200, inbody, b;
   static unsigned char code[3];
 
-  c64u_startup();
-  if (!server[0])
-    return 0;
-
-  // The request line carries the full URL (proxy style); the Host header is
-  // the URL's own host. A URL without a scheme goes as it is.
-  // With a path in the server setting (a relay on a host that routes by Host,
-  // such as Heroku), it goes as prefix/scheme/host/path and Host is the server.
+  got404 = 0;
   path = url;
   urlHost[0] = 0;
   p = strstr(url, "://");
@@ -311,8 +313,8 @@ uint16_t c64u_http_get(const char *url, unsigned char *buffer, uint16_t max_len)
   cmd_start(NET, NET_WRITE);
   cmd_byte(handle);
   cmd_ascii("GET ");
-  if (tempPrefix[0] && p) {
-    cmd_ascii(tempPrefix);
+  if (prefix && p) {
+    cmd_ascii(prefix);
     cmd_byte('/');
     for (i = 0; url + i < p - 3; ++i)  // the scheme
       cmd_byte(to_ascii(url[i]));
@@ -324,7 +326,7 @@ uint16_t c64u_http_get(const char *url, unsigned char *buffer, uint16_t max_len)
   cmd_ascii(" HTTP/1.0");
   cmd_crlf();
   cmd_ascii("Host: ");
-  cmd_ascii((urlHost[0] && !tempPrefix[0]) ? urlHost : tempHost);
+  cmd_ascii((urlHost[0] && !(prefix && p)) ? urlHost : tempHost);
   cmd_crlf();
   cmd_ascii("Connection: close");
   cmd_crlf();
@@ -381,8 +383,10 @@ uint16_t c64u_http_get(const char *url, unsigned char *buffer, uint16_t max_len)
         code[hpos - 9] = b;
       if (hpos < 255)
         ++hpos;
-      if (hpos == 12)
+      if (hpos == 12) {
         ok200 = (code[0] == '2' && code[1] == '0' && code[2] == '0');
+        got404 = (code[0] == '4' && code[1] == '0' && code[2] == '4');
+      }
       // End of headers: CR LF CR LF
       if (b == ((match & 1) ? 0x0A : 0x0D)) {
         if (++match == 4)
@@ -399,6 +403,44 @@ done:
   uci_exec(60);
 
   return ok200 ? bodylen : 0;
+}
+
+// Which form the server takes, found on the first request: path form first
+// (any relay); a 404 means a game server reached directly, so the full URL.
+#define FORM_UNKNOWN 0
+#define FORM_PATH    1
+#define FORM_FULL    2
+static unsigned char form;
+static char formServer[81];  // the server the form was found for
+
+uint16_t c64u_http_get(const char *url, unsigned char *buffer, uint16_t max_len)
+{
+  static uint16_t n;
+
+  c64u_startup();
+  if (!server[0])
+    return 0;
+
+  // A path typed after the host (host/r) is always the path form
+  server_port();
+  if (tempPrefix[0])
+    return http_once(url, buffer, max_len, tempPrefix);
+
+  if (strcmp(formServer, server)) {
+    form = FORM_UNKNOWN;
+    strcpy(formServer, server);
+  }
+  if (form == FORM_FULL)
+    return http_once(url, buffer, max_len, 0);
+
+  n = http_once(url, buffer, max_len, "/r");
+  if (n) {
+    form = FORM_PATH;
+  } else if (got404 && form == FORM_UNKNOWN) {
+    form = FORM_FULL;
+    n = http_once(url, buffer, max_len, 0);
+  }
+  return n;
 }
 
 /* ---------------------------------------------------------------------------
@@ -467,8 +509,10 @@ static void title(void)
 
 static void input_line(char *buf, unsigned char max)
 {
-  unsigned char len, c;
+  unsigned char len, c, sx, sy;
 
+  sx = wherex();  // the field may run over more than one line
+  sy = wherey();
   len = (unsigned char)strlen(buf);
   cputs(buf);
   cursor(1);
@@ -479,9 +523,9 @@ static void input_line(char *buf, unsigned char max)
     if (c == CH_DEL) {
       if (len) {
         --len;
-        gotox(wherex() - 1);
+        gotoxy((sx + len) % 40, sy + (sx + len) / 40);
         cputc(' ');
-        gotox(wherex() - 1);
+        gotoxy((sx + len) % 40, sy + (sx + len) / 40);
       }
       continue;
     }
@@ -496,7 +540,7 @@ static void input_line(char *buf, unsigned char max)
 
 static void ask_server(void)
 {
-  cputs("\r\nServer or relay (host, host:port or\r\nhost/r for a relay on Heroku):\r\n");
+  cputs("\r\nServer or relay (host or host:port):\r\n");
   textcolor(COLOR_WHITE);
   input_line(server, sizeof(server) - 1);
   textcolor(COLOR_GRAY3);
