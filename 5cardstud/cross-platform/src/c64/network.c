@@ -20,7 +20,14 @@
 #define CMD 15    // The secondary address for the Command channel
 
 
-#ifndef USE_EMULATOR
+#if defined(C64U)
+#include "c64u.h"
+
+int getResponse(char *url, unsigned char *buffer, uint16_t max_len)
+{
+  return c64u_http_get(url, buffer, max_len) > 0;
+}
+#elif !defined(USE_EMULATOR)
 int getResponse(char *url, unsigned char *buffer, uint16_t max_len)
 {
   static int16_t count;

@@ -1,0 +1,555 @@
+#ifdef __C64__
+#ifdef C64U
+
+/*
+  C64 Ultimate support: runs the game with no FujiNet.
+
+  - HTTP goes over the Ultimate Command Interface (UCI) network target ($03):
+    a plain HTTP/1.0 GET over a TCP socket. The C64 Ultimate has no TLS, so
+    the server is set at startup (host or host:port) and an https:// endpoint
+    is fetched from it over plain HTTP.
+  - At startup the Command Interface is checked; if it is off, or the network
+    is not up, the player is told what to do and can try again.
+  - App keys and the server setting are kept as files on the drive the game
+    was loaded from (see appkey.c).
+*/
+
+#include <c64.h>
+#include <cbm.h>
+#include <conio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <peekpoke.h>
+#include "c64u.h"
+
+// UCI registers
+#define UCI_CTRL (*(volatile unsigned char *)0xDF1C)
+#define UCI_ID   (*(volatile unsigned char *)0xDF1D)
+#define UCI_CMD  (*(volatile unsigned char *)0xDF1D)
+#define UCI_DATA (*(volatile unsigned char *)0xDF1E)
+#define UCI_STAT (*(volatile unsigned char *)0xDF1F)
+
+// Control register (write)
+#define C_PUSH   0x01
+#define C_ACC    0x02
+#define C_ABORT  0x04
+#define C_CLRERR 0x08
+
+// Status register (read)
+#define S_DATA   0x80
+#define S_STAT   0x40
+#define S_STATE  0x30
+#define S_ERROR  0x08
+
+// Network target
+#define NET            0x03
+#define NET_IDENTIFY   0x01
+#define NET_GET_IPADDR 0x05
+#define NET_OPEN_TCP   0x07
+#define NET_CLOSE      0x09
+#define NET_READ       0x10
+#define NET_WRITE      0x11
+
+#define READ_LEN 892      // bytes asked for per socket read (the response queue is 896)
+#define HTTP_TIMEOUT 600  // jiffies (about 10 s) with no data before giving up
+
+#define SERVER_FILE "fcs-server"
+
+unsigned char c64u_dev = 8;
+static unsigned char started;
+
+static unsigned char cmd[320];
+static unsigned int cmdlen;
+static unsigned char resp[900];
+static unsigned int resplen;
+static unsigned char stat[64];
+static unsigned char statlen;
+static unsigned char ip[4];
+
+static char server[41];  // host or host:port, as typed
+
+/* ---------------------------------------------------------------------------
+   Low level UCI
+--------------------------------------------------------------------------- */
+
+static unsigned int jiffies(void)
+{
+  unsigned int j;
+  do {
+    j = (PEEK(0xA1) << 8) | PEEK(0xA2);
+  } while (j != ((PEEK(0xA1) << 8) | PEEK(0xA2)));
+  return j;
+}
+
+// Wait for a reply (state data last or data more). Returns 1 on timeout.
+static unsigned char uci_wait(unsigned int timeout)
+{
+  unsigned int start = jiffies();
+  while (!(UCI_CTRL & 0x20)) {
+    if (jiffies() - start > timeout)
+      return 1;
+  }
+  return 0;
+}
+
+// Get the UCI idle: clear an error, accept left-over data, abort a stuck command
+static void uci_idle(void)
+{
+  unsigned int start = jiffies();
+  unsigned char st;
+
+  if (UCI_CTRL & S_ERROR)
+    UCI_CTRL = C_CLRERR;
+
+  while ((st = (UCI_CTRL & S_STATE)) != 0) {
+    if (st >= 0x20)
+      UCI_CTRL = C_ACC;
+    if (jiffies() - start > 120) {
+      UCI_CTRL = C_ABORT;
+      return;
+    }
+  }
+}
+
+static void cmd_start(unsigned char target, unsigned char command)
+{
+  cmd[0] = target;
+  cmd[1] = command;
+  cmdlen = 2;
+}
+
+static void cmd_byte(unsigned char b)
+{
+  if (cmdlen < sizeof(cmd))
+    cmd[cmdlen++] = b;
+}
+
+// Send cmd, read the whole reply into resp and stat. Returns 1 on timeout.
+static unsigned char uci_exec(unsigned int timeout)
+{
+  unsigned int i;
+  unsigned char b;
+
+  uci_idle();
+  for (i = 0; i < cmdlen; ++i)
+    UCI_CMD = cmd[i];
+  UCI_CTRL = C_PUSH;
+
+  resplen = 0;
+  statlen = 0;
+  stat[0] = 0;
+
+  if (uci_wait(timeout)) {
+    UCI_CTRL = C_ABORT;
+    return 1;
+  }
+
+  for (;;) {
+    while (UCI_CTRL & S_DATA) {
+      b = UCI_DATA;
+      if (resplen < sizeof(resp))
+        resp[resplen++] = b;
+    }
+    while (UCI_CTRL & S_STAT) {
+      b = UCI_STAT;
+      if (statlen < sizeof(stat) - 1)
+        stat[statlen++] = b;
+    }
+    if ((UCI_CTRL & S_STATE) == 0x30) {
+      // More data: accept this block and wait for the next
+      UCI_CTRL = C_ACC;
+      if (uci_wait(timeout)) {
+        UCI_CTRL = C_ABORT;
+        return 1;
+      }
+      continue;
+    }
+    UCI_CTRL = C_ACC;
+    break;
+  }
+
+  stat[statlen] = 0;
+  return 0;
+}
+
+// Status "00,OK"?
+static unsigned char status_ok(void)
+{
+  return statlen >= 2 && stat[0] == '0' && stat[1] == '0';
+}
+
+/* ---------------------------------------------------------------------------
+   Command Interface check
+--------------------------------------------------------------------------- */
+
+#define UCI_OK     0
+#define UCI_OFF    1
+#define UCI_NO_NET 2
+#define UCI_NO_IP  3
+
+static unsigned char uci_check(void)
+{
+  unsigned char i, id;
+
+  // The identification register reads $C9 ($49 while the UCI IRQ is on).
+  // With the Command Interface off nothing answers here, so read it a few times.
+  for (i = 0; i < 8; ++i) {
+    id = UCI_ID;
+    if (id != 0xC9 && id != 0x49)
+      return UCI_OFF;
+  }
+
+  cmd_start(NET, NET_IDENTIFY);
+  if (uci_exec(60) || !status_ok() || resplen == 0)
+    return UCI_NO_NET;
+
+  cmd_start(NET, NET_GET_IPADDR);
+  cmd_byte(0);
+  if (uci_exec(60) || resplen < 4)
+    return UCI_NO_NET;
+  memcpy(ip, resp, 4);
+  if (!(ip[0] | ip[1] | ip[2] | ip[3]))
+    return UCI_NO_IP;
+
+  return UCI_OK;
+}
+
+/* ---------------------------------------------------------------------------
+   HTTP over a TCP socket
+--------------------------------------------------------------------------- */
+
+// The C64 side is PETSCII; the network wants ASCII
+static unsigned char to_ascii(unsigned char c)
+{
+  if (c >= 0x41 && c <= 0x5A)
+    return c + 0x20;
+  if (c >= 0xC1 && c <= 0xDA)
+    return c - 0x80;
+  return c;
+}
+
+static void cmd_ascii(const char *s)
+{
+  while (*s)
+    cmd_byte(to_ascii(*s++));
+}
+
+static void cmd_crlf(void)
+{
+  cmd_byte(0x0D);
+  cmd_byte(0x0A);
+}
+
+// Split server into host (in tempHost) and port
+static char tempHost[41];
+static unsigned int server_port(void)
+{
+  char *colon;
+  strcpy(tempHost, server);
+  colon = strchr(tempHost, ':');
+  if (colon) {
+    *colon = 0;
+    return (unsigned int)atoi(colon + 1);
+  }
+  return 80;
+}
+
+uint16_t c64u_http_get(const char *url, unsigned char *buffer, uint16_t max_len)
+{
+  static const char *path;
+  static unsigned int port, count, i, bodylen, start;
+  static unsigned char handle, match, hpos, ok200, inbody, b;
+  static unsigned char code[3];
+
+  c64u_startup();
+  if (!server[0])
+    return 0;
+
+  // Keep only the path (and query) of the url; the host is the server set at startup
+  path = strstr(url, "://");
+  path = path ? path + 3 : url;
+  path = strchr(path, '/');
+  if (!path)
+    path = "/";
+
+  port = server_port();
+
+  // Open
+  cmd_start(NET, NET_OPEN_TCP);
+  cmd_byte(port & 0xFF);
+  cmd_byte(port >> 8);
+  cmd_ascii(tempHost);
+  cmd_byte(0);
+  if (uci_exec(HTTP_TIMEOUT) || !status_ok() || resplen < 1)
+    return 0;
+  handle = resp[0];
+
+  // Request
+  cmd_start(NET, NET_WRITE);
+  cmd_byte(handle);
+  cmd_ascii("GET ");
+  cmd_ascii(path);
+  cmd_ascii(" HTTP/1.0");
+  cmd_crlf();
+  cmd_ascii("Host: ");
+  cmd_ascii(tempHost);
+  cmd_crlf();
+  cmd_ascii("Connection: close");
+  cmd_crlf();
+  cmd_crlf();
+
+  bodylen = 0;
+  ok200 = 0;
+
+  if (uci_exec(HTTP_TIMEOUT) || !status_ok())
+    goto done;
+
+  // Response: headers, then the body into buffer
+  match = 0;
+  hpos = 0;
+  inbody = 0;
+  start = jiffies();
+
+  for (;;) {
+    cmd_start(NET, NET_READ);
+    cmd_byte(handle);
+    cmd_byte(READ_LEN & 0xFF);
+    cmd_byte(READ_LEN >> 8);
+    if (uci_exec(HTTP_TIMEOUT))
+      goto done;
+
+    count = 0;
+    if (resplen >= 2) {
+      count = resp[0] | (resp[1] << 8);
+      if (count > resplen - 2)
+        count = resplen - 2;
+    }
+
+    if (count == 0) {
+      // "01,CONNECTION CLOSED BY HOST" ends the response
+      if (statlen >= 2 && stat[0] == '0' && stat[1] == '1')
+        break;
+      if (jiffies() - start > HTTP_TIMEOUT) {
+        ok200 = 0;
+        goto done;
+      }
+      continue;
+    }
+    start = jiffies();
+
+    for (i = 2; i < count + 2; ++i) {
+      b = resp[i];
+      if (inbody) {
+        if (bodylen < max_len)
+          buffer[bodylen++] = b;
+        continue;
+      }
+      // Status line: "HTTP/1.x 200 ..."
+      if (hpos >= 9 && hpos <= 11)
+        code[hpos - 9] = b;
+      if (hpos < 255)
+        ++hpos;
+      if (hpos == 12)
+        ok200 = (code[0] == '2' && code[1] == '0' && code[2] == '0');
+      // End of headers: CR LF CR LF
+      if (b == ((match & 1) ? 0x0A : 0x0D)) {
+        if (++match == 4)
+          inbody = 1;
+      } else {
+        match = (b == 0x0D) ? 1 : 0;
+      }
+    }
+  }
+
+done:
+  cmd_start(NET, NET_CLOSE);
+  cmd_byte(handle);
+  uci_exec(60);
+
+  return ok200 ? bodylen : 0;
+}
+
+/* ---------------------------------------------------------------------------
+   Server setting, kept in a file on the drive the game was loaded from
+--------------------------------------------------------------------------- */
+
+// Drive status "00, OK"? Reads the error channel (15 must be open).
+static unsigned char drive_ok(void)
+{
+  char st[4];
+  if (cbm_read(15, st, 2) < 2)
+    return 0;
+  return st[0] == '0' && st[1] == '0';
+}
+
+static void load_server(void)
+{
+  int n = 0;
+  unsigned char i, ok;
+
+  server[0] = 0;
+  if (cbm_open(15, c64u_dev, 15, ""))
+    return;
+  if (cbm_open(2, c64u_dev, 2, SERVER_FILE ",s,r") == 0) {
+    ok = drive_ok();
+    if (ok)
+      n = cbm_read(2, server, sizeof(server) - 1);
+    cbm_close(2);
+  }
+  cbm_close(15);
+  if (n <= 0) {
+    server[0] = 0;
+    return;
+  }
+  server[n] = 0;
+  // Stop at the first control character (a trailing RETURN, say)
+  for (i = 0; server[i]; ++i) {
+    if ((unsigned char)server[i] < 32) {
+      server[i] = 0;
+      break;
+    }
+  }
+}
+
+static void save_server(void)
+{
+  cbm_open(15, c64u_dev, 15, "s0:" SERVER_FILE);
+  cbm_close(15);
+  if (cbm_open(2, c64u_dev, 2, SERVER_FILE ",s,w") == 0) {
+    cbm_write(2, server, strlen(server));
+    cbm_close(2);
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Startup screen
+--------------------------------------------------------------------------- */
+
+static void title(void)
+{
+  clrscr();
+  textcolor(COLOR_WHITE);
+  cputs("5 Card Stud for the C64 Ultimate\r\n\r\n");
+  textcolor(COLOR_GRAY3);
+}
+
+static void input_line(char *buf, unsigned char max)
+{
+  unsigned char len, c;
+
+  len = (unsigned char)strlen(buf);
+  cputs(buf);
+  cursor(1);
+  for (;;) {
+    c = cgetc();
+    if (c == CH_ENTER)
+      break;
+    if (c == CH_DEL) {
+      if (len) {
+        --len;
+        gotox(wherex() - 1);
+        cputc(' ');
+        gotox(wherex() - 1);
+      }
+      continue;
+    }
+    if (len < max && ((c >= 32 && c < 128) || (c >= 0xC1 && c <= 0xDA))) {
+      buf[len++] = c;
+      cputc(c);
+    }
+  }
+  buf[len] = 0;
+  cursor(0);
+}
+
+static void ask_server(void)
+{
+  cputs("\r\nServer (host or host:port):\r\n");
+  textcolor(COLOR_WHITE);
+  input_line(server, sizeof(server) - 1);
+  textcolor(COLOR_GRAY3);
+  save_server();
+}
+
+void c64u_startup(void)
+{
+  unsigned char r, c;
+
+  if (started)
+    return;
+  started = 1;
+
+  c64u_dev = PEEK(0xBA);  // the last device used: the one the game was loaded from
+  if (c64u_dev < 8)
+    c64u_dev = 8;
+
+  bordercolor(COLOR_BLACK);
+  bgcolor(COLOR_BLACK);
+
+  load_server();
+
+  for (;;) {
+    title();
+    cputs("Checking the Command Interface...\r\n\r\n");
+    r = uci_check();
+    if (r == UCI_OK)
+      break;
+
+    textcolor(COLOR_LIGHTRED);
+    switch (r) {
+      case UCI_OFF:
+        cputs("The Command Interface is off.\r\n\r\n");
+        textcolor(COLOR_GRAY3);
+        cputs("Open the Ultimate menu and set\r\n");
+        cputs("Command Interface to Enabled,\r\n");
+        cputs("then return here.\r\n");
+        break;
+      case UCI_NO_NET:
+        cputs("The network does not answer.\r\n\r\n");
+        textcolor(COLOR_GRAY3);
+        cputs("The Command Interface is on, but its\r\n");
+        cputs("network target did not reply.\r\n");
+        break;
+      default:
+        cputs("No network connection.\r\n\r\n");
+        textcolor(COLOR_GRAY3);
+        cputs("Check the network cable or Wi-Fi\r\n");
+        cputs("in the Ultimate menu.\r\n");
+        break;
+    }
+    textcolor(COLOR_WHITE);
+    cputs("\r\nPress any key to try again");
+    cgetc();
+  }
+
+  for (;;) {
+    title();
+    textcolor(COLOR_LIGHTGREEN);
+    cputs("Command Interface: on\r\n");
+    textcolor(COLOR_GRAY3);
+    cprintf("IP address: %u.%u.%u.%u\r\n", ip[0], ip[1], ip[2], ip[3]);
+    cprintf("Server: %s\r\n", server[0] ? server : "(not set)");
+
+    if (!server[0]) {
+      ask_server();
+      continue;
+    }
+
+    textcolor(COLOR_WHITE);
+    cputs("\r\nS: change server   RETURN: play");
+    do {
+      c = cgetc();
+    } while (c != CH_ENTER && c != 's' && c != 'S');
+
+    if (c == CH_ENTER)
+      break;
+    title();
+    ask_server();
+  }
+
+  clrscr();
+}
+
+#endif /* C64U */
+#endif /* __C64__ */

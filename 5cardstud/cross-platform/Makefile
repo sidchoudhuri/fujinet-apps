@@ -60,6 +60,12 @@ CFLAGS = -Os --static-locals
 # Default: none
 ASFLAGS =
 
+# C64 Ultimate build (no FujiNet, uses the Ultimate Command Interface):
+#   make TARGETS=c64 C64U=1
+ifdef C64U
+CFLAGS += -DC64U
+endif
+
 # Additional linker flags and options.
 # Default: none
 # LDFLAGS =   -C apple2-hgr.cfg  -D __STACKSIZE__=0x0200 -D __HIMEM__=0xBF00 isn't working

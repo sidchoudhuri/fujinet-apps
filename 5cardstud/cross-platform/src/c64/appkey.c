@@ -26,7 +26,16 @@ typedef struct {
 
 appkeyC64 appkey;
 
-#ifdef USE_EMULATOR
+#if defined(C64U)
+  // C64 Ultimate: app keys are files on the drive the game was loaded from
+  #include "c64u.h"
+  #define USE_APPKEY_FILES
+  #define DEV c64u_dev
+  #define SEC_NUM 0
+  #define OPEN_APPKEY_PREFIX "appkey-"
+  #define OPEN_APPKEY_DELIM "-"
+#elif defined(USE_EMULATOR)
+  #define USE_APPKEY_FILES
   #define DEV 11
   #define SEC_NUM 0
   #define OPEN_APPKEY_PREFIX "appkey-"
@@ -50,7 +59,11 @@ unsigned char open_appkey(unsigned char open_mode, unsigned int creator_id, unsi
 {
   static unsigned char appkey_error;
 
-  #ifdef USE_EMULATOR
+  #ifdef C64U
+  c64u_startup();
+  #endif
+
+  #ifdef USE_APPKEY_FILES
 
   if (open_mode == APPKEY_WRITE)
     strcpy(appkey.payload.write.value, "s:");
@@ -92,7 +105,7 @@ unsigned char open_appkey(unsigned char open_mode, unsigned int creator_id, unsi
     cbm_write(LFN, &appkey, sizeof(appkey));
   #endif
 
-  #ifdef USE_EMULATOR
+  #ifdef USE_APPKEY_FILES
     return appkey_error;
   #endif
 
@@ -115,7 +128,7 @@ void read_appkey(unsigned int creator_id, unsigned char app_id, unsigned char ke
   if (appkey_error = open_appkey(APPKEY_READ, creator_id, app_id, key_id))
     return;
 
-  #ifndef USE_EMULATOR
+  #ifndef USE_APPKEY_FILES
     cbm_close(LFN);
     appkey_error = cbm_open(LFN,DEV,SEC_NUM,(const char *)&command);
   #endif
@@ -153,7 +166,7 @@ void write_appkey(unsigned int creator_id, unsigned char app_id, unsigned char k
   appkey.payload.read.length = len;
   memcpy(&appkey.payload.read.value, data, appkey.payload.read.length);
 
-  #ifdef USE_EMULATOR
+  #ifdef USE_APPKEY_FILES
     cbm_write(LFN, &appkey.payload.read, sizeof(appkey.payload.read));
   #else
     appkey.command = FUJICMD_WRITE_APPKEY;
